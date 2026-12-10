@@ -128,7 +128,7 @@ func checkTempIndexKey(txn kv.Transaction, tmpRec *temporaryIndexRecord, originI
 // temporaryIndexRecord is the record information of an index.
 type temporaryIndexRecord struct {
 	vals     []byte
-	skip     bool // skip indicates that the index key is already exists, we should not add it.
+	skip     bool // skip indicates that the normal index needs no mutation; temp history still needs cleanup.
 	delete   bool
 	unique   bool
 	distinct bool
@@ -211,9 +211,13 @@ func (w *mergeIndexWorker) BackfillData(ctx context.Context, taskRange reorgBack
 			}
 
 			for i, idxRecord := range w.buffers.tmpIdxRecords {
-				// The index is already exists, we skip it, no needs to backfill it.
-				// The following update, delete, insert on these rows, TiDB can handle it correctly.
-				// If all batch are skipped, update first index key to make txn commit to release lock.
+				// Remove consumed temp history even when the normal index needs no change,
+				// so a stale tombstone cannot hide a later normal entry. This transaction
+				// also makes cleanup conflict with concurrent temp index writers.
+				err = txn.GetMemBuffer().Delete(w.buffers.tmpIdxKeys[i])
+				if err != nil {
+					return err
+				}
 				if idxRecord.skip {
 					continue
 				}
@@ -224,11 +228,6 @@ func (w *mergeIndexWorker) BackfillData(ctx context.Context, taskRange reorgBack
 				} else {
 					err = txn.GetMemBuffer().Set(originIdxKey, idxRecord.vals)
 				}
-				if err != nil {
-					return err
-				}
-
-				err = txn.GetMemBuffer().Delete(w.buffers.tmpIdxKeys[i])
 				if err != nil {
 					return err
 				}
@@ -391,7 +390,8 @@ func fetchTempIndexVals(
 			for _, elem := range tempIdxVal {
 				if elem.KeyVer == tablecodec.TempIndexKeyTypeMerge || elem.KeyVer == tablecodec.TempIndexKeyTypeDelete {
 					// For 'm' version kvs, they are double-written.
-					// For 'd' version kvs, they are written before reorg (delete-only or write-only) and can be dropped safely.
+					// Merge follows a successful Running phase, so 'd' version kvs here
+					// are initial delete-only/write-only writes covered by the snapshot.
 					continue
 				}
 

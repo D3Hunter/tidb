@@ -479,9 +479,9 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			// Otherwise, it may cause the temp index value to be overwritten, leading to data inconsistency.
 			var dupHandle kv.Handle
 			if keyIsTempIdxKey {
-				dupHandle, value, err = FetchDuplicatedHandleForTempIndexKey(ctx, key, txn)
+				dupHandle, value, err = FetchDuplicatedHandleForTempIndexKey(ctx, key, txn, keyVer)
 			} else if len(tempKey) > 0 {
-				dupHandle, value, err = FetchDuplicatedHandleForTempIndexKey(ctx, tempKey, txn)
+				dupHandle, value, err = FetchDuplicatedHandleForTempIndexKey(ctx, tempKey, txn, keyVer)
 			}
 			if err != nil {
 				return nil, err
@@ -700,8 +700,8 @@ func GenTempIdxKeyByState(indexInfo *model.IndexInfo, indexKey kv.Key) (key, tem
 		case model.BackfillStateRunning:
 			// Write to the temporary index.
 			tablecodec.IndexKey2TempIndexKey(indexKey)
-			// Transactions in DeleteOnly/WriteOnly commit before the backfill snapshot,
-			// so their temp index writes must not be replayed on merge.
+			// Initial DeleteOnly/WriteOnly writes are covered by the backfill snapshot
+			// and must not be replayed on merge. Rollback also reuses DeleteOnly.
 			if indexInfo.State == model.StateDeleteOnly || indexInfo.State == model.StateWriteOnly {
 				return nil, indexKey, tablecodec.TempIndexKeyTypeDelete
 			}
@@ -727,13 +727,13 @@ func (c *index) Exist(ec errctx.Context, loc *time.Location, txn kv.Transaction,
 
 		// If index current is in creating status and using ingest mode, we need first
 		// check key exist status in temp index.
-		key, tempKey, _ := GenTempIdxKeyByState(c.idxInfo, key)
+		key, tempKey, tempKeyVer := GenTempIdxKeyByState(c.idxInfo, key)
 		if len(tempKey) > 0 {
 			key = tempKey
 		}
 
 		if distinct {
-			dupHandle, err := FetchDuplicatedHandle(context.Background(), key, txn)
+			dupHandle, err := FetchDuplicatedHandle(context.Background(), key, txn, tempKeyVer)
 			if err != nil {
 				return false, nil, err
 			}
@@ -766,10 +766,11 @@ func (c *index) Exist(ec errctx.Context, loc *time.Location, txn kv.Transaction,
 }
 
 // FetchDuplicatedHandle is used to find the duplicated row's handle for a given unique index key.
+// tempKeyVer is the caller's current version from GenTempIdxKeyByState.
 func FetchDuplicatedHandle(ctx context.Context, key kv.Key,
-	txn kv.Transaction) (dupHandle kv.Handle, err error) {
+	txn kv.Transaction, tempKeyVer byte) (dupHandle kv.Handle, err error) {
 	if tablecodec.IsTempIndexKey(key) {
-		dupHandle, _, err := FetchDuplicatedHandleForTempIndexKey(ctx, key, txn)
+		dupHandle, _, err := FetchDuplicatedHandleForTempIndexKey(ctx, key, txn, tempKeyVer)
 		return dupHandle, err
 	}
 	// The index key is not from temp index.
@@ -783,8 +784,9 @@ func FetchDuplicatedHandle(ctx context.Context, key kv.Key,
 // FetchDuplicatedHandleForTempIndexKey is used to find the duplicated row's handle for a given unique index key.
 // It is used when the index key is from temp index.
 // The function will check the temp index key first, if not found, it will check the origin index key.
+// tempKeyVer is the caller's current version from GenTempIdxKeyByState.
 func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
-	txn kv.Transaction) (dupHandle kv.Handle, oldVal []byte, err error) {
+	txn kv.Transaction, tempKeyVer byte) (dupHandle kv.Handle, oldVal []byte, err error) {
 	tempRawVal, err := getKeyInTxn(ctx, txn, tempKey)
 	if err != nil {
 		return nil, tempRawVal, err
@@ -819,12 +821,14 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 			return nil, tempRawVal, err
 		}
 		if originHandle.Equal(curElem.Handle) {
-			if curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge || curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete {
-				// Merge-state deletes remove the normal key; pre-reorg deletes are
-				// covered by the backfill snapshot. Neither can leave this normal key stale.
+			if curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
+				(curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete && tempKeyVer == tablecodec.TempIndexKeyTypeMerge) {
+				// Merge-state deletes remove the normal key. A d marker can also be
+				// written during post-snapshot rollback; only a caller using m proves
+				// that Running succeeded and the snapshot covered the d marker.
 				return originHandle, tempRawVal, nil
 			}
-			// Running deletes can leave a stale normal key behind.
+			// Running and rollback deletes can leave a stale normal key behind.
 			return nil, tempRawVal, nil
 		}
 		// The inequality means multiple modifications happened in the same key.
